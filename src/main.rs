@@ -22,7 +22,7 @@ use std::str;
 
 use log::{debug, error, info, trace};
 use log::LevelFilter;
-use log4rs::append::console::ConsoleAppender;
+use log4rs::append::console::{ConsoleAppender, Target};
 use log4rs::config::{Appender, Logger, Root};
 use log4rs::encode::pattern::PatternEncoder;
 use log4rs::Handle;
@@ -110,6 +110,13 @@ struct Torrent {
 }
 
 fn main() -> io::Result<()> {
+    let types = [
+        FileStatus::NotFound,
+        FileStatus::Bad,
+        FileStatus::Ok,
+        FileStatus::Unverified,
+    ]
+    .map(FileStatus::as_str);
     let matches = Command::new("torrent-verify")
         .arg(
             Arg::new("file")
@@ -126,16 +133,19 @@ fn main() -> io::Result<()> {
                 .action(clap::ArgAction::SetTrue)
         )
         .arg(
-            Arg::new("list_type")
+            Arg::new("list")
                 .long("list")
-                .help("list files of type")
-                .value_parser(["notfound", "bad", "ok", "unverified"])
+                .conflicts_with("list0")
+                .help("List matching files, one per line")
+                .value_name("TYPE")
+                .value_parser(types),
         )
         .arg(
-            Arg::new("list_type")
+            Arg::new("list0")
                 .long("list0")
-                .help("list files of type, separated by nulls (ideal for xargs)")
-                .value_parser(["notfound", "bad", "ok", "unverified"])
+                .help("List matching files separated by nulls (for xargs -0)")
+                .value_name("TYPE")
+                .value_parser(types),
         )
         .get_matches();
 
@@ -145,14 +155,22 @@ fn main() -> io::Result<()> {
         });
 
         let quiet_mode = matches.get_flag("quiet");
-        bootstrap_logger(quiet_mode);
+        let list = matches
+            .get_one::<String>("list")
+            .map(|kind| (kind.as_str(), '\n'))
+            .or_else(|| {
+                matches
+                    .get_one::<String>("list0")
+                    .map(|kind| (kind.as_str(), '\0'))
+            });
+        bootstrap_logger(quiet_mode, list.is_some());
         info!("Quiet mode is set to {:?}", quiet_mode);
 
         info!("{}", format!("Checking torrent {:?}", torrent_file));
         let mut buffer = Vec::new();
         match file.read_to_end(&mut buffer) {
             Ok(_) => match de::from_bytes::<Torrent>(&buffer) {
-                Ok(t) => verify_torrent(&t)?,
+                Ok(t) => verify_torrent(&t, list)?,
                 Err(e) => error!("ERROR: {:?}", e),
             },
             Err(e) => error!("ERROR: {:?}", e),
@@ -161,7 +179,7 @@ fn main() -> io::Result<()> {
     Ok(())
 }
 
-fn verify_torrent(torrent: &Torrent) -> io::Result<()> {
+fn verify_torrent(torrent: &Torrent, list: Option<(&str, char)>) -> io::Result<()> {
     let file_list = get_file_list(torrent);
     let piece_size = get_piece_size(torrent);
     let size = file_list
@@ -186,14 +204,22 @@ fn verify_torrent(torrent: &Torrent) -> io::Result<()> {
     );
     let statuses = check_files(&file_list, piece_size, &piece_hashes);
     let mut valid = 0;
+    let mut output = io::stdout();
     for (file, status) in file_list.iter().zip(statuses) {
         if status == FileStatus::Ok {
-            info!("{:?}", file.path);
             valid += 1;
+        }
+        if let Some((kind, separator)) = list {
+            if status.as_str() == kind {
+                write!(output, "{}{}", file.path.display(), separator)?;
+            }
+        } else if status == FileStatus::Ok {
+            info!("{:?}", file.path);
         } else {
             println!("{:?} is not valid", file.path);
         }
     }
+    output.flush()?;
     info!("{} ok, {} not ok", valid, file_list.len() - valid);
     Ok(())
 }
@@ -270,6 +296,17 @@ enum FileStatus {
     Bad,
     NotFound,
     Unverified,
+}
+
+impl FileStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Bad => "bad",
+            Self::NotFound => "notfound",
+            Self::Unverified => "unverified",
+        }
+    }
 }
 
 fn check_files(files: &[TorrentDataFile], piece_size: u64, hashes: &[String]) -> Vec<FileStatus> {
@@ -387,7 +424,7 @@ fn hash_bytes(bytes: &[u8]) -> String {
     owned_string
 }
 
-fn bootstrap_logger(quiet_mode: bool) -> Handle {
+fn bootstrap_logger(quiet_mode: bool, list_mode: bool) -> Handle {
 
     let level = if quiet_mode {
         LevelFilter::Off
@@ -395,13 +432,18 @@ fn bootstrap_logger(quiet_mode: bool) -> Handle {
     else {
         LevelFilter::Info
     };
-    let stdout = ConsoleAppender::builder()
+    let console = ConsoleAppender::builder()
+        .target(if list_mode {
+            Target::Stderr
+        } else {
+            Target::Stdout
+        })
         .encoder(Box::new(PatternEncoder::new(
             "[{d(%Y-%m-%d %H:%M:%S)}][{h({l})}] {m}{n}",
         )))
         .build();
 
-    let stdout_appender = Appender::builder().build("stdout", Box::new(stdout));
+    let stdout_appender = Appender::builder().build("stdout", Box::new(console));
     let config = log4rs::config::Config::builder()
         .appender(stdout_appender)
         .logger(
